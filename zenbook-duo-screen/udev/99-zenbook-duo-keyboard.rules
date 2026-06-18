@@ -1,0 +1,31 @@
+# Disables/re-enables the ASUS Zenbook Duo's lower screen (ScreenPad Plus,
+# eDP-2) depending on whether the detachable keyboard is attached.
+#
+# The keyboard (ASUSTeK Computer Inc., USB id 0b05:1b2c) is a composite USB
+# device: docking or undocking it makes the kernel emit a whole burst of
+# uevents (the top-level USB device, its interfaces, and the resulting
+# /dev/input nodes for its HID sub-functions). To avoid reacting to each one:
+#
+#   - Only the top-level USB device's add/remove is matched here
+#     (DEVTYPE=="usb_device"), not its interfaces or input nodes.
+#   - The idVendor/idProduct match only works on "add" (sysfs attributes may
+#     already be gone by the time a "remove" event is processed), so a tag
+#     is stashed in the udev database on add and reused to match "remove".
+#   - zenbook-duo-screen itself debounces and re-checks the real hardware
+#     state before doing anything, so even if this rule still fires more
+#     than once per dock/undock, the result is correct and idempotent.
+#
+# Install:
+#   sudo cp 99-zenbook-duo-keyboard.rules /etc/udev/rules.d/
+#   sudo cp ../target/release/zenbook-duo-screen /usr/local/bin/
+#   sudo udevadm control --reload
+#
+# zenbook-duo-screen re-execs itself (via runuser) as the logged-in desktop
+# user so it can reach their GNOME session bus, so it must stay setuid-root
+# free and runnable by root - which is how udev invokes it.
+
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0b05", ATTR{idProduct}=="1b2c", ENV{ZENBOOK_DUO_KEYBOARD}="1"
+
+ACTION=="add", ENV{ZENBOOK_DUO_KEYBOARD}=="1", RUN+="/usr/bin/systemd-run --no-block --quiet --collect --property=Type=oneshot --unit=zenbook-duo-screen-add /usr/local/bin/zenbook-duo-screen add"
+
+ACTION=="remove", ENV{ZENBOOK_DUO_KEYBOARD}=="1", RUN+="/usr/bin/systemd-run --no-block --quiet --collect --property=Type=oneshot --unit=zenbook-duo-screen-remove /usr/local/bin/zenbook-duo-screen remove"
