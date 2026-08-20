@@ -16,10 +16,13 @@ pub struct SessionUser {
 }
 
 /// Finds the desktop user with an active session bus by scanning
-/// `/run/user/<uid>/bus`. The Zenbook Duo is a single-user laptop, so when
-/// several users have an active session (e.g. one switched away rather than
-/// logged out), the one with the most recently used bus socket is assumed
-/// to be the active one.
+/// `/run/user/<uid>/bus`.
+///
+/// Ties are broken by the bus socket's mtime, which is its *creation* time -
+/// a unix socket's mtime does not advance with traffic - so this picks the
+/// most recently logged-in user, not necessarily the one currently in front
+/// of the machine. That is fine for a single-user laptop; if you ever fast-
+/// user-switch on this box, query logind (`sd_seat_get_active`) instead.
 fn find_session_user() -> Result<SessionUser> {
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir("/run/user").context("reading /run/user")? {

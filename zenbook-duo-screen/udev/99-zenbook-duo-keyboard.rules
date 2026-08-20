@@ -26,6 +26,11 @@
 
 ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0b05", ATTR{idProduct}=="1b2c", ENV{ZENBOOK_DUO_KEYBOARD}="1"
 
-ACTION=="add", ENV{ZENBOOK_DUO_KEYBOARD}=="1", RUN+="/usr/bin/systemd-run --no-block --quiet --collect --property=Type=oneshot --unit=zenbook-duo-screen-add /usr/local/bin/zenbook-duo-screen add"
+# No --unit= here on purpose: a fixed unit name makes systemd-run fail with
+# "unit already exists" for every event that lands while a previous instance
+# is still in its debounce window, which is precisely the normal case during
+# a dock burst. Letting systemd generate a unique transient name each time
+# leaves the flock inside zenbook-duo-screen as the single serialisation point.
+ACTION=="add", ENV{ZENBOOK_DUO_KEYBOARD}=="1", RUN+="/usr/bin/systemd-run --no-block --quiet --collect --property=Type=oneshot /usr/local/bin/zenbook-duo-screen add"
 
-ACTION=="remove", ENV{ZENBOOK_DUO_KEYBOARD}=="1", RUN+="/usr/bin/systemd-run --no-block --quiet --collect --property=Type=oneshot --unit=zenbook-duo-screen-remove /usr/local/bin/zenbook-duo-screen remove"
+ACTION=="remove", ENV{ZENBOOK_DUO_KEYBOARD}=="1", RUN+="/usr/bin/systemd-run --no-block --quiet --collect --property=Type=oneshot /usr/local/bin/zenbook-duo-screen remove"
