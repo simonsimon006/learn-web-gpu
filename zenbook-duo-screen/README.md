@@ -8,7 +8,7 @@ polling loop required.
 ## How it works
 
 1. A udev rule (`udev/99-zenbook-duo-keyboard.rules`) matches the keyboard's
-   USB device (ASUSTeK, `0b05:1b2c`) and runs this binary on attach/detach.
+   USB device (ASUSTeK, `0b05:1bf2`) and runs this binary on dock/undock.
 2. udev runs as root and has no GNOME session bus, so on startup the binary
    re-execs itself (via `runuser`) as the logged-in desktop user, pointed at
    that user's `org.gnome.Mutter.DisplayConfig` session bus.
@@ -17,6 +17,11 @@ polling loop required.
    waits ~600ms for the burst to settle, then checks the real hardware state
    by scanning `/sys/bus/usb/devices` for the keyboard. A file lock ensures
    only one instance per burst actually talks to Mutter.
+
+   Note the keyboard does **not** disappear when detached - it drops off USB
+   and reconnects over Bluetooth under a *different* product id (`0b05:1bf3`).
+   So "a Duo keyboard exists" is always true and tells you nothing; presence
+   on the **USB bus** is what means "docked", and that is what is checked.
 4. It calls `GetCurrentState`/`ApplyMonitorsConfig` on
    `org.gnome.Mutter.DisplayConfig` - the same D-Bus API GNOME Settings uses
    - to drop or add the `eDP-2` output from the current monitor layout.
@@ -28,10 +33,14 @@ The keyboard's USB id and the lower screen's connector name are hardcoded
 revision or kernel/driver version. Confirm both before relying on this:
 
 ```sh
-# With the keyboard attached, find its USB id:
+# With the keyboard DOCKED, find its USB id:
 lsusb | grep -i asus
-# Update VENDOR_ID / KEYBOARD_PRODUCT_ID in src/keyboard.rs if it differs
-# from 0b05:1b2c, and the idVendor/idProduct values in the udev rule.
+# Or watch the transport switch as you undock - USB (bus 0003) becomes
+# Bluetooth (bus 0005) with a different product id:
+sudo dmesg -w | grep -i 'zenbook duo keyboard'
+# Add the USB id to KEYBOARD_PRODUCT_IDS in src/keyboard.rs and to the
+# ATTR{idProduct} alternation in the udev rule if yours is neither
+# 1bf2 nor 1b2c. Do not add the Bluetooth id - that is the detached state.
 
 # Find the lower screen's connector name:
 busctl --user call org.gnome.Mutter.DisplayConfig \

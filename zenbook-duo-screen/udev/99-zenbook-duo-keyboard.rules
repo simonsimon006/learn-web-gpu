@@ -1,10 +1,16 @@
 # Disables/re-enables the ASUS Zenbook Duo's lower screen (ScreenPad Plus,
-# eDP-2) depending on whether the detachable keyboard is attached.
+# eDP-2) depending on whether the detachable keyboard is docked.
 #
-# The keyboard (ASUSTeK Computer Inc., USB id 0b05:1b2c) is a composite USB
-# device: docking or undocking it makes the kernel emit a whole burst of
-# uevents (the top-level USB device, its interfaces, and the resulting
-# /dev/input nodes for its HID sub-functions). To avoid reacting to each one:
+# Docked, the keyboard is a composite USB device (ASUSTeK, 0b05:1bf2 on
+# UX8406; 0b05:1b2c is reported on other revisions). Detaching it does NOT
+# make it go away - it drops off USB and reconnects over Bluetooth as
+# 0b05:1bf3. Only the USB ids are matched here, because presence on the USB
+# bus is exactly what "docked" means; the Bluetooth id must never be matched,
+# since that is the detached state.
+#
+# Docking makes the kernel emit a burst of uevents (the top-level USB device,
+# its six interfaces, and the resulting /dev/input nodes). To avoid reacting
+# to each one:
 #
 #   - Only the top-level USB device's add/remove is matched here
 #     (DEVTYPE=="usb_device"), not its interfaces or input nodes.
@@ -24,7 +30,7 @@
 # user so it can reach their GNOME session bus, so it must stay setuid-root
 # free and runnable by root - which is how udev invokes it.
 
-ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0b05", ATTR{idProduct}=="1b2c", ENV{ZENBOOK_DUO_KEYBOARD}="1"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0b05", ATTR{idProduct}=="1bf2|1b2c", ENV{ZENBOOK_DUO_KEYBOARD}="1"
 
 # No --unit= here on purpose: a fixed unit name makes systemd-run fail with
 # "unit already exists" for every event that lands while a previous instance
