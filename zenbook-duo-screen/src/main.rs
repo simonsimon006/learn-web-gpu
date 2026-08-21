@@ -6,6 +6,7 @@
 mod display_config;
 mod keyboard;
 mod privsep;
+mod state;
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -35,51 +36,128 @@ const SETTLE: Duration = Duration::from_millis(400);
 /// Upper bound on apply/re-check rounds, so flapping hardware can't spin here.
 const MAX_PASSES: usize = 3;
 
+const USAGE: &str = "\
+usage: zenbook-duo-screen [auto|enable|disable|toggle]
+
+  auto      follow the keyboard: docked disables the lower screen, undocked
+            enables it. The default, and what the udev rule uses (it passes
+            the uevent's `add`/`remove`, both of which mean auto).
+  enable    force the lower screen on,  ignoring the keyboard
+  disable   force the lower screen off, ignoring the keyboard
+  toggle    flip whatever Mutter currently reports";
+
+/// What to do about the lower screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Read the hardware and follow it. Debounced, because udev wakes us
+    /// mid-burst and the triggering event says nothing about the end state.
+    Auto,
+    /// Force a state regardless of where the keyboard is. Applied immediately:
+    /// a human typed this, so there is no event burst to wait out.
+    Force(Desired),
+}
+
+/// The state the lower screen should end up in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Desired {
+    On,
+    Off,
+    /// Whatever it currently is not.
+    Flip,
+}
+
+/// `Err` carries a ready-to-print message; a mistyped verb is a usage error,
+/// not a failure worth an `anyhow` backtrace.
+fn parse_mode(arg: &str) -> std::result::Result<Mode, String> {
+    Ok(match arg {
+        // udev passes the uevent action; both mean "go look at the hardware".
+        "auto" | "add" | "remove" => Mode::Auto,
+        "enable" | "on" => Mode::Force(Desired::On),
+        "disable" | "off" => Mode::Force(Desired::Off),
+        "toggle" => Mode::Force(Desired::Flip),
+        other => return Err(format!("unrecognised argument {other:?}\n\n{USAGE}")),
+    })
+}
+
 fn main() -> Result<()> {
     // Default to `info`: under udev/systemd there is no RUST_LOG in the
     // environment, and env_logger's own default (`error`) would silence
     // every diagnostic this program emits.
     env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
 
-    let action = std::env::args().nth(1).unwrap_or_else(|| "unknown".into());
+    let arg = std::env::args().nth(1).unwrap_or_else(|| "auto".into());
+    if matches!(arg.as_str(), "-h" | "--help" | "help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    // Parsed before the privilege drop so a typo fails immediately and
+    // visibly, instead of being silently swallowed the way any unknown word
+    // used to be.
+    let mode = match parse_mode(&arg) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
 
     // udev invokes us as root; re-launch as the desktop user so we can talk
     // to their GNOME session bus, then do the real work in that process.
     if nix::unistd::geteuid().is_root() {
-        let code = privsep::relaunch_as_session_user(&action)?;
+        let code = privsep::relaunch_as_session_user(&arg)?;
         std::process::exit(code);
     }
 
-    let Some(_lock) = acquire_lock() else {
-        log::info!("[{action}] another instance holds the lock, skipping");
+    // An explicit command must not silently do nothing just because a udev
+    // instance happens to hold the lock, so wait our turn instead of bailing.
+    // Auto keeps skipping: another instance is already handling the burst.
+    let Some(_lock) = acquire_lock(mode != Mode::Auto) else {
+        log::info!("[{arg}] another instance holds the lock, skipping");
         return Ok(());
     };
 
+    let connection =
+        zbus::blocking::Connection::session().context("connecting to the GNOME session bus")?;
+    let proxy = DisplayConfigProxyBlocking::new(&connection)
+        .context("creating the org.gnome.Mutter.DisplayConfig proxy")?;
+
+    match mode {
+        Mode::Auto => run_auto(&proxy, &arg)?,
+        Mode::Force(desired) => {
+            log::info!("[{arg}] forcing lower screen {desired:?}");
+            apply_lower_screen(&proxy, desired)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Follows the hardware: debounce, apply, then re-check in case the keyboard
+/// moved while we were mid-apply (those events are dropped by the lock, so
+/// nothing else would retrigger us).
+fn run_auto(proxy: &DisplayConfigProxyBlocking<'_>, arg: &str) -> Result<()> {
     std::thread::sleep(DEBOUNCE);
 
-    // `action` is only ever a breadcrumb for the journal - the actual
-    // decision comes from the hardware, since a dock/undock emits a burst of
-    // events and whichever one woke us says nothing about the final state.
     let mut last_applied: Option<bool> = None;
     for pass in 0..MAX_PASSES {
-        let attached = keyboard::is_keyboard_attached()?;
-        if last_applied == Some(attached) {
+        let docked = keyboard::is_keyboard_attached()?;
+        if last_applied == Some(docked) {
             break;
         }
-        log::info!("[{action}] pass {pass}: keyboard attached={attached}");
-        apply_lower_screen_state(attached)?;
-        last_applied = Some(attached);
+        log::info!("[{arg}] pass {pass}: keyboard docked={docked}");
+        // Docked means the keyboard physically covers the lower screen.
+        apply_lower_screen(proxy, if docked { Desired::Off } else { Desired::On })?;
+        last_applied = Some(docked);
         std::thread::sleep(SETTLE);
     }
 
     Ok(())
 }
 
-/// Takes a non-blocking exclusive lock so that, when udev fires several of
-/// these in quick succession, only one actually talks to Mutter; the rest
-/// exit immediately and let the in-flight one (which debounces and
-/// re-checks the hardware state) settle on the right outcome.
-fn acquire_lock() -> Option<Flock<std::fs::File>> {
+/// Serialises against other instances so two of these can't race each other
+/// into Mutter. `wait` blocks until the lock is free (explicit commands);
+/// otherwise this returns `None` immediately if someone else holds it.
+fn acquire_lock(wait: bool) -> Option<Flock<std::fs::File>> {
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     let path = format!("{runtime_dir}/zenbook-duo-screen.lock");
     let file = OpenOptions::new()
@@ -88,44 +166,53 @@ fn acquire_lock() -> Option<Flock<std::fs::File>> {
         .write(true)
         .open(path)
         .ok()?;
-    Flock::lock(file, FlockArg::LockExclusiveNonblock).ok()
+    let how = if wait {
+        FlockArg::LockExclusive
+    } else {
+        FlockArg::LockExclusiveNonblock
+    };
+    Flock::lock(file, how).ok()
 }
 
-fn apply_lower_screen_state(keyboard_attached: bool) -> Result<()> {
-    let connection =
-        zbus::blocking::Connection::session().context("connecting to the GNOME session bus")?;
-    let proxy = DisplayConfigProxyBlocking::new(&connection)
-        .context("creating the org.gnome.Mutter.DisplayConfig proxy")?;
-
+fn apply_lower_screen(proxy: &DisplayConfigProxyBlocking<'_>, desired: Desired) -> Result<()> {
     let (serial, monitors, logical_monitors, _properties) = proxy
         .get_current_state()
         .context("calling GetCurrentState")?;
 
-    let lower_screen_enabled = logical_monitors.iter().any(|lm| {
+    let currently_enabled = logical_monitors.iter().any(|lm| {
         lm.monitors
             .iter()
             .any(|m| m.connector == LOWER_SCREEN_CONNECTOR)
     });
 
-    // Keyboard docked over the lower screen means it should be off, so the
-    // desired state is simply the inverse of the keyboard's presence.
-    let desired_enabled = !keyboard_attached;
-    if lower_screen_enabled == desired_enabled {
+    let want_enabled = match desired {
+        Desired::On => true,
+        Desired::Off => false,
+        Desired::Flip => !currently_enabled,
+    };
+
+    if currently_enabled == want_enabled {
         log::info!(
             "lower screen already {}, nothing to do",
-            if desired_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            }
+            state_name(want_enabled)
         );
         return Ok(());
     }
 
-    let new_logical_monitors = if keyboard_attached {
-        disable_lower_screen(&monitors, &logical_monitors)?
-    } else {
+    let new_logical_monitors = if want_enabled {
         enable_lower_screen(&monitors, &logical_monitors)?
+    } else {
+        // Record the layout we're about to tear down, so re-enabling can
+        // replay it instead of deriving the geometry from scratch.
+        match logical_monitors
+            .iter()
+            .map(|lm| to_apply_logical_monitor(lm, &monitors))
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(full) => state::save(&full),
+            Err(err) => log::warn!("could not snapshot the current layout: {err:#}"),
+        }
+        disable_lower_screen(&monitors, &logical_monitors)?
     };
 
     proxy
@@ -137,15 +224,12 @@ fn apply_lower_screen_state(keyboard_attached: bool) -> Result<()> {
         )
         .context("calling ApplyMonitorsConfig")?;
 
-    log::info!(
-        "lower screen {}",
-        if keyboard_attached {
-            "disabled"
-        } else {
-            "enabled"
-        }
-    );
+    log::info!("lower screen {}", state_name(want_enabled));
     Ok(())
+}
+
+fn state_name(enabled: bool) -> &'static str {
+    if enabled { "enabled" } else { "disabled" }
 }
 
 /// Carries every logical monitor over to the new config except the one
@@ -177,19 +261,24 @@ fn disable_lower_screen(
     Ok(kept)
 }
 
-/// Carries every existing logical monitor over unchanged and appends a new
-/// one for the lower screen, placed directly below the upper screen.
+/// Brings the lower screen back.
 ///
-/// The Y offset has to be the *upper* screen's logical height - its current
-/// mode height in physical pixels divided by the scale that logical monitor
-/// is running at. Using the lower screen's own height or scale (as an earlier
-/// version did) puts the two rectangles at a distance that doesn't match the
-/// upper screen's real extent, and Mutter rejects the whole config with
-/// "Logical monitors not adjacent".
+/// Prefers replaying the layout saved when it was switched off, because that
+/// layout came out of Mutter and is therefore one Mutter accepts. Only when
+/// there is nothing usable saved does this fall back to deriving the
+/// geometry, which has to reproduce Mutter's own rounding
+/// (`roundf(size / scale)`) closely enough that the rectangles touch exactly
+/// - otherwise the config is rejected as "Logical monitors not adjacent".
 fn enable_lower_screen(
     monitors: &[MonitorInfo],
     logical_monitors: &[LogicalMonitorInfo],
 ) -> Result<Vec<ApplyLogicalMonitor>> {
+    if let Some(restored) = state::load(monitors, LOWER_SCREEN_CONNECTOR) {
+        log::info!("replaying the layout saved when the lower screen was switched off");
+        return Ok(restored);
+    }
+
+    log::info!("no usable saved layout; deriving one below {UPPER_SCREEN_CONNECTOR}");
     let mut new_config: Vec<ApplyLogicalMonitor> = logical_monitors
         .iter()
         .map(|lm| to_apply_logical_monitor(lm, monitors))
