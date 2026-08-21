@@ -37,14 +37,17 @@ const SETTLE: Duration = Duration::from_millis(400);
 const MAX_PASSES: usize = 3;
 
 const USAGE: &str = "\
-usage: zenbook-duo-screen [auto|enable|disable|toggle]
+usage: zenbook-duo-screen [auto|enable|disable|toggle|dump]
 
   auto      follow the keyboard: docked disables the lower screen, undocked
             enables it. The default, and what the udev rule uses (it passes
             the uevent's `add`/`remove`, both of which mean auto).
   enable    force the lower screen on,  ignoring the keyboard
   disable   force the lower screen off, ignoring the keyboard
-  toggle    flip whatever Mutter currently reports";
+  toggle    flip whatever Mutter currently reports
+  dump      print Mutter's current state and the config `enable` would send,
+            without changing anything. Run this with the lower screen OFF to
+            see why enabling it fails.";
 
 /// What to do about the lower screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +58,8 @@ enum Mode {
     /// Force a state regardless of where the keyboard is. Applied immediately:
     /// a human typed this, so there is no event burst to wait out.
     Force(Desired),
+    /// Report what Mutter says and what we would send it. Changes nothing.
+    Dump,
 }
 
 /// The state the lower screen should end up in.
@@ -75,6 +80,7 @@ fn parse_mode(arg: &str) -> std::result::Result<Mode, String> {
         "enable" | "on" => Mode::Force(Desired::On),
         "disable" | "off" => Mode::Force(Desired::Off),
         "toggle" => Mode::Force(Desired::Flip),
+        "dump" | "status" => Mode::Dump,
         other => return Err(format!("unrecognised argument {other:?}\n\n{USAGE}")),
     })
 }
@@ -127,9 +133,127 @@ fn main() -> Result<()> {
             log::info!("[{arg}] forcing lower screen {desired:?}");
             apply_lower_screen(&proxy, desired)?;
         }
+        Mode::Dump => dump(&proxy)?,
     }
 
     Ok(())
+}
+
+/// Prints everything needed to work out why a config is being rejected:
+/// what Mutter reports, the logical sizes it implies, whether a saved layout
+/// is usable, and the exact config `enable` would send. Changes nothing.
+fn dump(proxy: &DisplayConfigProxyBlocking<'_>) -> Result<()> {
+    let (serial, monitors, logical_monitors, _properties) = proxy
+        .get_current_state()
+        .context("calling GetCurrentState")?;
+
+    println!("serial: {serial}");
+    println!("keyboard docked: {:?}", keyboard::is_keyboard_attached());
+
+    println!("\n=== physical monitors ===");
+    for m in &monitors {
+        println!(
+            "{} (vendor={:?} product={:?}, {} modes)",
+            m.spec.connector,
+            m.spec.vendor,
+            m.spec.product,
+            m.modes.len()
+        );
+        for mode in &m.modes {
+            let current = display_config::prop_bool(&mode.properties, "is-current");
+            let preferred = display_config::prop_bool(&mode.properties, "is-preferred");
+            // Only the interesting ones - a panel can advertise dozens.
+            if !current && !preferred {
+                continue;
+            }
+            println!(
+                "  {:<24} {}x{} @{:.3}  preferred_scale={}  supported={:?}{}{}",
+                mode.id,
+                mode.width,
+                mode.height,
+                mode.refresh_rate,
+                mode.preferred_scale,
+                mode.supported_scales,
+                if current { "  [CURRENT]" } else { "" },
+                if preferred { "  [PREFERRED]" } else { "" },
+            );
+        }
+    }
+
+    println!("\n=== logical monitors (the layout Mutter is running) ===");
+    for lm in &logical_monitors {
+        let connectors: Vec<&str> = lm.monitors.iter().map(|m| m.connector.as_str()).collect();
+        println!(
+            "{:?} x={} y={} scale={} (bits {:#018x}) transform={} primary={}",
+            connectors,
+            lm.x,
+            lm.y,
+            lm.scale,
+            lm.scale.to_bits(),
+            lm.transform,
+            lm.primary
+        );
+        // The logical extent Mutter derives from this, which is what
+        // adjacency is actually checked against.
+        if let Some(mode) = current_mode(&monitors, connectors[0]) {
+            println!(
+                "    logical extent: {}x{}  => occupies y {}..{}",
+                (mode.width as f64 / lm.scale).round() as i32,
+                (mode.height as f64 / lm.scale).round() as i32,
+                lm.y,
+                lm.y + (mode.height as f64 / lm.scale).round() as i32,
+            );
+        } else {
+            println!("    (no is-current mode reported for {})", connectors[0]);
+        }
+    }
+
+    println!("\n=== saved layout ===");
+    match state::load(&monitors, LOWER_SCREEN_CONNECTOR) {
+        Some(saved) => {
+            println!("usable - `enable` would replay this verbatim:");
+            for lm in &saved {
+                println!("  {}", describe(lm));
+            }
+        }
+        None => println!("not usable - `enable` would fall back to derived geometry"),
+    }
+
+    println!("\n=== what `enable` would send ===");
+    let lower_on = logical_monitors.iter().any(|lm| {
+        lm.monitors
+            .iter()
+            .any(|m| m.connector == LOWER_SCREEN_CONNECTOR)
+    });
+    if lower_on {
+        println!(
+            "(skipped: {LOWER_SCREEN_CONNECTOR} is currently ON, so this would be a no-op.\n\
+             Run `zenbook-duo-screen disable` first, then `dump` again.)"
+        );
+    } else {
+        match enable_lower_screen(&monitors, &logical_monitors) {
+            Ok(config) => {
+                for lm in &config {
+                    println!("  {}", describe(lm));
+                }
+            }
+            Err(err) => println!("could not even build a config: {err:#}"),
+        }
+    }
+
+    Ok(())
+}
+
+fn describe(lm: &ApplyLogicalMonitor) -> String {
+    let monitors: Vec<String> = lm
+        .monitors
+        .iter()
+        .map(|m| format!("{}@{}", m.connector, m.mode_id))
+        .collect();
+    format!(
+        "x={} y={} scale={} transform={} primary={} {:?}",
+        lm.x, lm.y, lm.scale, lm.transform, lm.primary, monitors
+    )
 }
 
 /// Follows the hardware: debounce, apply, then re-check in case the keyboard
@@ -215,6 +339,14 @@ fn apply_lower_screen(proxy: &DisplayConfigProxyBlocking<'_>, desired: Desired) 
         disable_lower_screen(&monitors, &logical_monitors)?
     };
 
+    // Built before the call because the config is moved into it, and this is
+    // exactly what we need to see when Mutter rejects it.
+    let attempted = new_logical_monitors
+        .iter()
+        .map(describe)
+        .collect::<Vec<_>>()
+        .join("\n  ");
+
     proxy
         .apply_monitors_config(
             serial,
@@ -222,7 +354,7 @@ fn apply_lower_screen(proxy: &DisplayConfigProxyBlocking<'_>, desired: Desired) 
             new_logical_monitors,
             HashMap::new(),
         )
-        .context("calling ApplyMonitorsConfig")?;
+        .with_context(|| format!("ApplyMonitorsConfig rejected this layout:\n  {attempted}"))?;
 
     log::info!("lower screen {}", state_name(want_enabled));
     Ok(())
